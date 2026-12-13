@@ -6,8 +6,6 @@
 #define SetupServerField 1002
 #define SetupPlayButton 1003
 #define SetupStatusField 1004
-#define SetupLinkTrigger 1005
-#define SetupLinkList 1006
 #define SetupButtonsTrigger 1007
 #define SetupButtonsList 1008
 
@@ -31,7 +29,6 @@
 #define GameMenuHelpTalk 2105
 #define GameMenuAbout 2106
 
-#define RomIncompatibleAlert 3000
 #define MessageAlert 3001
 
 #define HelpPlayString 4000

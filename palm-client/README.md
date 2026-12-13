@@ -1,13 +1,13 @@
 # FujiRealm — Palm OS Client
 
 FujiRealm for Palm OS (**FN Realm** in the launcher, creator `ADFR`), on the
-same live server as the Atari 8-bit, Lynx, Amiga and CoCo 3 clients, through
-**FujiNet's N1: device**. The setup screen selects one of four links:
-Legacy cradle (Palm OS 3.3+), USB Library (Handspring Visor USB cradle),
-BuiltIn SerLib, or Serial Library. The named libraries use the old Palm
-Serial Manager and work on Palm OS 3.1. See
-[fujinet-palm](https://github.com/dillera/fujinet-palm) for the Visor USB
-bridge and FujiNet hardware setup.
+same live server as the Atari 8-bit, Lynx, Amiga and CoCo 3 clients through
+**the installed NioLib Palm shared library**. Install the latest `NioLib.prc`
+in internal RAM, select and Save your transport in **NIO Config**, and start
+the matching NIO host before tapping Play. Springboard, serial cradle and
+Handspring Visor USB use the transport selected in NIO Config; the game
+never changes that global setting. USB requires the NIO Generic Port 2 host,
+not the legacy regular-FujiNet bridge.
 
 Same server, same wire protocol (`$BF` bootstrap + realtime v3 COBS/CRC-16),
 same logical tile ids. The protocol, bootstrap, terrain cache, movement
@@ -51,19 +51,40 @@ make SERVER_HOST=my.host    # bake another default server in
 make install FUJINET=<ip>   # queue the .prc on FujiNet's SD card; HotSync to install
 ```
 
-Each build is also copied to `build/FujiRealm-<depth>bpp.prc`. The build runs
-in the `fujinet-palm-toolchain` Docker image (override with `IMAGE=palmdev`).
-It compiles the FujiBus framing and N: driver from the sibling
-`fujinet-texasHoldEm/palm/common` checkout (`FUJINET_HOLDEM` can override its
-path). `src/fnlink.c` adds the four port choices while keeping the small
-legacy network driver. This linked Palm build includes GPL-3.0 code; see
-`THIRD-PARTY-NOTICES.md`. Art is converted on the host by `tools/palm_art.py`.
+For a **Visor Prism**, use `make GFX_DEPTH=8` and install
+`build/FujiRealm-8bpp.prc` (also copied to `build/FujiRealm.prc`). The creator
+and identity preference format are preserved, so existing names/tokens and
+button layouts survive the update. The old link preference is ignored.
 
-On a Visor with a USB cradle, choose **USB Library** before tapping Play.
-Run `visorbridge.js` and FujiNet-PC, or connect the cradle to the supported
-ESP32-S3 USB host firmware, as described in `fujinet-palm/README.md`. On an
-emulator, choose **Serial Library**. For a serial HotSync cradle connected
-directly to FujiNet, choose **Legacy cradle** on Palm OS 3.3+.
+The build uses `~/nio/palmdev-toolchain/palm-build` with Palm SDK 3.5 and the
+current source in `~/nio/fujinet-nio-lib`. Set `PALMDEV_TOOLCHAIN`, `NIO_LIB`,
+or `NIO_WORKSPACE` for a different layout. Run the toolchain's setup first;
+Docker and the selected SDK must already be available. Host art generation
+requires Python 3 and Pillow.
+
+The client archive is rebuilt from the selected nio-lib checkout in
+`build/nio-sdk-3.5`; the NIO checkout's build outputs are not modified. The
+application links only `libniolib-client.a`; install your matching latest
+`NioLib.prc` separately. See `../THIRD-PARTY-NOTICES.md` for GPL-3.0 notices.
+
+Login and realtime TCP use independent sequential read/write offsets. Only
+confirmed bytes advance offsets, including partial writes followed by BUSY.
+Uncertain failures stop the stream rather than replaying game commands. EOF
+is reported after final buffered bytes reach the parser. Returning to setup
+or exiting releases the shared-library foreground session. Missing libraries
+and transport failures show an error directing you to NioLib/NIO Config.
+The disconnect alert records the operation (`R`/`W`/`O`/`C`), NIO and Palm
+errors, installed library implementation (`Lib`), requested offset/count and
+RX/TX offsets. With implementation 15's optional version-1 developer record,
+a matching Springboard failure also shows `CS1` phase (`p`), reason (`r`),
+guard (`g`), raw result (`s`, hex) and packet reason (`k`). The app only reads
+this metadata before cleanup; it does not reset or modify library state.
+Library calls are synchronous; a failed link can delay the UI until the
+library timeout expires.
+
+Run `make test` for native transport behavior tests (no device required).
+Hardware acceptance: login, world load, movement/combat/dialogue, Leave the
+Realm, reconnect, and Home/relaunch. Check both USB and Springboard if used.
 
 | `GFX_DEPTH` | Art | Screen |
 | --- | --- | --- |
@@ -82,7 +103,9 @@ build is closest).
 
 ## Testing in an emulator
 
-`tools/emulator/` holds a playtest rig: CloudpilotEmu (which emulates the
+**Legacy rig:** the scripts below target regular FujiNet and do not validate
+the NioLib port. An NIO-compatible peer and installed NioLib are required.
+`tools/emulator/` holds the earlier playtest rig: CloudpilotEmu (which emulates the
 Palm III/IIIx/IIIc/V, m100, m505 and more, with grey and colour LCDs) with
 its cradle serial port bridged through a socat pty pair to FujiNet-PC (the
 RS232 build of FujiNetMicro), so the client talks to a real FujiNet and the

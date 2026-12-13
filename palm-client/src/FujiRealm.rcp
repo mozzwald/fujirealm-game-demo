@@ -24,10 +24,7 @@ BEGIN
     FIELD ID SetupNameField AT (40 50 50 12) UNDERLINED SINGLELINE MAXCHARS 8
     LABEL "Server:" AUTOID AT (2 66)
     FIELD ID SetupServerField AT (40 66 118 12) UNDERLINED SINGLELINE MAXCHARS 47
-    LABEL "Link:" AUTOID AT (2 85)
-    POPUPTRIGGER "Legacy cradle" ID SetupLinkTrigger AT (36 82 108 12) LEFTANCHOR FONT 0
-    POPUPLIST ID SetupLinkTrigger SetupLinkList
-    LIST "Legacy cradle" "USB Library" "BuiltIn SerLib" "Serial Library" ID SetupLinkList AT (36 82 112 48) NONUSABLE FONT 0
+    LABEL "Link: NioLib (set in NIO Config)" AUTOID AT (2 85)
     LABEL "Buttons:" AUTOID AT (2 101)
     POPUPTRIGGER "Prism" ID SetupButtonsTrigger AT (48 98 96 12) LEFTANCHOR FONT 0
     POPUPLIST ID SetupButtonsTrigger SetupButtonsList
@@ -92,14 +89,6 @@ BEGIN
         MENUITEM SEPARATOR
         MENUITEM "About FujiRealm" ID GameMenuAbout "A"
     END
-END
-
-ALERT ID RomIncompatibleAlert
-ERROR
-BEGIN
-    TITLE "FN Realm"
-    MESSAGE "Legacy cradle needs Palm OS 3.3 or later. Choose another link."
-    BUTTONS "OK"
 END
 
 ALERT ID MessageAlert

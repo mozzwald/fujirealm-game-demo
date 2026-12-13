@@ -2,7 +2,7 @@
 
 FujiRealm's original code is MIT licensed; see `LICENSE`. This file records
 the third-party work it builds on, and what each piece asks of you if you
-redistribute it. The Palm client now uses GPL-3.0 code from Texas Hold'em;
+redistribute it. The Palm client links GPL-3.0 code from fujinet-nio-lib;
 see its section below for the effect on a distributed Palm binary.
 
 ---
@@ -100,15 +100,15 @@ against [CloudpilotEmu](https://github.com/cloudpilot-emu/cloudpilot-emu)
 OS Emulator (© Palm, Inc.). The patch carries the same license. It is a
 development tool only: nothing from it is linked into the Palm client.
 
-## FujiNet Texas Hold'em — Palm FujiBus and N: driver
+## fujinet-nio-lib — Palm shared-library client adapter
 
-The Palm build compiles `palm/common/fujibus.c` and `palm/common/fnnet.c`
-from [fujinet-texasHoldEm](https://github.com/dillera/fujinet-texasHoldEm),
-which is GPL-3.0. `palm-client/src/fnlink.c` adapts its `fnlink.c` for the
-four Palm link modes. A distributed FujiRealm Palm binary containing this
-code must meet the GPL-3.0 requirements, including providing the complete
-corresponding source. The original FujiRealm code remains available under
-its MIT license.
+The Palm build links `libniolib-client.a` from the external
+[fujinet-nio-lib](https://github.com/mozzwald/fujinet-nio-lib) checkout,
+licensed under GPL-3.0. It calls the separately installed `NioLib.prc`.
+A distributed FujiRealm Palm binary containing the adapter must meet the
+GPL-3.0 requirements, including providing complete corresponding source.
+The original FujiRealm code remains available under its MIT license.
+The former Texas Hold'em FujiBus/N1 driver is no longer linked.
 
 ## Build-time tools
 

@@ -1,160 +1,188 @@
 #include <PalmOS.h>
-
-#include "fnnet.h"
+#include "NioLibClient.h"
 #include "net.h"
-#include "link_mode.h"
 
-#define UNIT 1
-#define CONNECT_WAIT_TICKS (SysTicksPerSecond() * 8)
-/* A run of polls with no answer at all means the cradle link is gone. */
-#define MAX_MISSES 8
+/* Stay within one shared-library packet, including metadata. */
+#define IO_CHUNK 512
+#define WRITE_WAIT_MS 10000
 
-static unsigned char chunk[FN_NET_CHUNK];
-static unsigned char link_mode = NET_LINK_COUNT;
-static unsigned link_error;
+static unsigned char chunk[IO_CHUNK];
+static unsigned init_result, init_error, library_impl;
 
-int net_init(unsigned char mode)
+int net_init(void)
 {
-    Err err;
-
-    if (mode == link_mode)
-        return 0;
-    net_done();
-    link_error = 0;
-    if (mode >= NET_LINK_COUNT)
-        return 1;
-    if (mode == NET_LINK_LEGACY) {
-        UInt32 present;
-        if (FtrGet(sysFileCSerialMgr, sysFtrNewSerialPresent, &present) != errNone ||
-            present == 0)
-            return 1;
-    }
-    err = FnOpenMode(mode);
-    if (err != errNone) {
-        link_error = err;
+    UInt16 ref;
+    NioLibVersion version;
+    library_impl = 0;
+    init_result = fn_init();
+    init_error = NioLibClientLastError();
+    if (init_result == FN_OK && !fn_is_ready())
+        init_result = FN_ERR_NOT_READY;
+    if (init_result != FN_OK) {
+        fn_shutdown();
         return 1;
     }
-    link_mode = mode;
+    version.size = sizeof version;
+    if (SysLibFind(nioLibName, &ref) == errNone &&
+        NioLibGetVersion(ref, &version) == errNone)
+        library_impl = version.implementation;
     return 0;
 }
 
 void net_done(void)
 {
-    FnClose();
-    link_mode = NET_LINK_COUNT;
+    fn_shutdown();
 }
 
-unsigned net_link_error(void)
+void net_init_error_text(char *out)
 {
-    return link_error;
+    if (init_result == FN_ERR_NOT_FOUND)
+        StrCopy(out, "Install NioLib.prc in internal RAM.");
+    else if (init_result == FN_ERR_UNSUPPORTED)
+        StrCopy(out, "Install the latest NioLib.prc.");
+    else
+        StrPrintF(out, "Check NIO Config/host. NIO %u, Palm %x.",
+                  init_result, init_error);
 }
 
-static void reset(struct net_stream *s)
+/* Optional, read-only developer record from NioLib implementation 15.
+ * NiL1/0x4e37 version 1 is documented in its NioLibCS1Diagnostic.h.
+ * It is not a trap ABI: ignore absent, differently sized/versioned or stale
+ * records. Never read CS1 registers or change NioLib's private state here. */
+struct cs1_diagnostic {
+    UInt16 size, version, device, command, phase, reason, guard, result;
+    UInt16 status_first, ack, sequence, status_last, sequence_last, expected_sequence;
+    UInt16 wire_length, expected_check, computed_check, reply_attempt, result_attempt;
+    UInt16 packet_reason, outcome, guard_detail;
+    UInt32 started, finished, fault_address;
+};
+
+static void capture_cs1(struct net_stream *s)
 {
-    MemSet(s, sizeof(*s), 0);
+    struct cs1_diagnostic d;
+    UInt16 size = sizeof d;
+    UInt16 command = s->operation == 'R' ? 2 : s->operation == 'W' ? 3 :
+                     s->operation == 'O' ? 1 : 4;
+    Int16 version = PrefGetAppPreferences(0x4e694c31UL, 0x4e37, &d, &size, false);
+
+    if (version != 1 || size != sizeof d || d.size != sizeof d || d.version != 1 ||
+        d.device != 0xfd || d.command != command ||
+        (Int32)(d.started - s->request_started) < 0 ||
+        (Int32)(d.finished - d.started) < 0 ||
+        (Int32)(TimGetTicks() - d.finished) < 0)
+        return;
+    s->cs1_phase = d.phase;
+    s->cs1_reason = d.reason;
+    s->cs1_guard = d.guard;
+    s->cs1_result = d.result;
+    s->cs1_packet = d.packet_reason;
+}
+
+static void request(struct net_stream *s, unsigned char op, unsigned long offset,
+                    unsigned size)
+{
+    s->operation = op;
+    s->request_offset = offset;
+    s->request_size = size;
+    s->request_started = TimGetTicks();
+}
+
+static int fail(struct net_stream *s, unsigned result)
+{
+    s->last_error = result;
+    s->palm_error = NioLibClientLastError();
+    s->library_impl = library_impl;
+    capture_cs1(s); /* Before any Close can replace the library failure record. */
+    s->failed = 1;
+    ++s->failures;
+    return 1;
 }
 
 int net_open(struct net_stream *s, const char *host, unsigned port)
 {
-    char url[96];
-    FnNetStatus st;
-    UInt32 deadline;
-    Err err;
+    unsigned result;
 
-    reset(s);
-    StrPrintF(url, "N1:TCP://%s:%u/", host, port);
-    err = FnNetOpen(UNIT, url, FN_NET_READ_WRITE, FN_NET_TRANS_NONE);
-    if (err != errNone) {
-        s->last_error = err;
-        return 1;
-    }
+    MemSet(s, sizeof(*s), 0);
+    request(s, 'O', 0, 0);
+    result = fn_tcp_open(&s->handle, host, port);
+    if (result != FN_OK)
+        return fail(s, result);
     s->open = 1;
-    deadline = TimGetTicks() + CONNECT_WAIT_TICKS;
-    for (;;) {
-        err = FnNetGetStatus(UNIT, &st);
-        if (err != errNone) {
-            s->last_error = err;
-            break;
-        }
-        if (st.connected || st.avail)
-            return 0;
-        if (st.error != FN_NET_OK && st.error != 0) {
-            s->ndev_error = st.error;
-            break;
-        }
-        if ((Int32)(TimGetTicks() - deadline) >= 0) {
-            s->ndev_error = st.error;
-            break;
-        }
-        SysTaskDelay(SysTicksPerSecond() / 10);
-    }
-    net_close(s);
-    return 1;
+    /* TCP connect is asynchronous. The first write waits for NOT_READY. */
+    return 0;
 }
 
 void net_close(struct net_stream *s)
 {
-    if (s->open)
-        FnNetClose(UNIT);
+    if (s->open) {
+        unsigned result;
+        if (!s->failed)
+            request(s, 'C', 0, 0);
+        result = fn_close(s->handle);
+        if (result != FN_OK && !s->failed)
+            fail(s, result);
+    }
     s->open = 0;
 }
 
 int net_write(struct net_stream *s, const unsigned char *buf, unsigned len)
 {
-    while (len > 0) {
-        unsigned part = len > FN_NET_CHUNK ? FN_NET_CHUNK : len;
-        Err err = FnNetWrite(UNIT, buf, part);
+    UInt32 deadline = TimGetTicks() +
+        (UInt32)SysTicksPerSecond() * (WRITE_WAIT_MS / 1000);
 
-        if (err != errNone) {
-            if (err == fnErrNoReply)
-                ++s->lost;
-            s->last_error = err;
-            return 1;
+    if (!s->open || s->failed || s->eof)
+        return 1;
+    while (len > 0) {
+        UInt16 written = 0, part = len > IO_CHUNK ? IO_CHUNK : len;
+        unsigned result;
+        request(s, 'W', s->tx_offset, part);
+        result = fn_write(s->handle, s->tx_offset, buf, part, &written);
+
+        if (written > part)
+            return fail(s, FN_ERR_IO);
+        /* The library reports confirmed progress even on a later failure. */
+        s->tx_offset += written;
+        s->tx_total += written;
+        buf += written;
+        len -= written;
+        if (result != FN_OK && result != FN_ERR_NOT_READY && result != FN_ERR_BUSY)
+            return fail(s, result); /* Never replay an ambiguous exchange. */
+        if (result != FN_OK || written == 0) {
+            if ((Int32)(TimGetTicks() - deadline) >= 0)
+                return fail(s, FN_ERR_TIMEOUT);
+            EvtResetAutoOffTimer();
+            SysTaskDelay(1);
         }
-        s->tx_total += part;
-        buf += part;
-        len -= part;
     }
     return 0;
 }
 
 int net_poll(struct net_stream *s)
 {
-    FnNetStatus st;
-    UInt16 room = (UInt16)(NET_RX_CAP - s->rx_count), want, got = 0, i;
-    Err err;
+    UInt16 room = (UInt16)(NET_RX_CAP - s->rx_count), got = 0, i;
+    UInt8 flags = 0;
+    unsigned result;
 
-    if (!s->open)
+    if (!s->open || s->failed)
         return -1;
     if (room == 0)
-        return 0;               /* parsers are behind; let them catch up */
+        return 0;
+    if (s->eof)
+        return s->rx_count ? 0 : -1;
+    if (room > IO_CHUNK)
+        room = IO_CHUNK;
     ++s->polls;
-    err = FnNetGetStatus(UNIT, &st);
-    if (err != errNone) {
-        s->last_error = err;
-        return ++s->misses >= MAX_MISSES ? -1 : 0;
-    }
-    s->misses = 0;
-    if (st.avail == 0) {
-        if (!st.connected) {
-            s->ndev_error = st.error;
-            return -1;          /* the server closed the connection */
-        }
+    request(s, 'R', s->rx_offset, room);
+    result = fn_read(s->handle, s->rx_offset, chunk, room, &got, &flags);
+    if (result == FN_ERR_NOT_READY || result == FN_ERR_BUSY)
         return 0;
+    if (result != FN_OK) {
+        fail(s, result);
+        return -1;
     }
-    want = st.avail;
-    if (want > room)
-        want = room;
-    if (want > FN_NET_CHUNK)
-        want = FN_NET_CHUNK;
-    err = FnNetRead(UNIT, chunk, want, &got);
-    if (err != errNone) {
-        /* Sent once (fnnet.h): the bytes of a lost reply are gone, and the
-         * COBS framing picks up again at the next zero. */
-        if (err == fnErrNoReply)
-            ++s->lost;
-        s->last_error = err;
-        return 0;
+    if (got > room) {
+        fail(s, FN_ERR_IO);
+        return -1;
     }
     for (i = 0; i < got; ++i) {
         s->rx[s->rx_write] = chunk[i];
@@ -162,8 +190,11 @@ int net_poll(struct net_stream *s)
             s->rx_write = 0;
     }
     s->rx_count += got;
+    s->rx_offset += got;
     s->rx_total += got;
-    return got;
+    s->eof = (flags & FN_READ_EOF) != 0;
+    /* Let the parser consume final bytes before reporting disconnection. */
+    return s->eof && !s->rx_count ? -1 : got;
 }
 
 int net_get(struct net_stream *s, unsigned char *byte)
@@ -179,14 +210,16 @@ int net_get(struct net_stream *s, unsigned char *byte)
 
 void net_error_text(const struct net_stream *s, char *out)
 {
-    if (s->last_error == fnErrNoReply)
-        StrCopy(out, "No answer from FujiNet. Is the cradle cabled to it?");
-    else if (s->last_error == fnErrRefused)
-        StrCopy(out, "FujiNet refused the request.");
-    else if (s->ndev_error != 0 && s->ndev_error != FN_NET_OK)
-        StrPrintF(out, "FujiNet network error %u.", (unsigned)s->ndev_error);
-    else if (s->last_error != 0)
-        StrPrintF(out, "Error %x.", (unsigned)s->last_error);
+    if (s->last_error)
+        StrPrintF(out, "%c NIO%u Palm%x Lib%u\nOff%lu n%u RX%lu TX%lu",
+                  s->operation, s->last_error, s->palm_error, s->library_impl,
+                  s->request_offset, s->request_size, s->rx_offset, s->tx_offset);
     else
         StrCopy(out, "The server closed the connection.");
+    if (s->cs1_phase) {
+        char detail[48];
+        StrPrintF(detail, "\nCS1 p%u r%u g%u s%x k%u", s->cs1_phase,
+                  s->cs1_reason, s->cs1_guard, s->cs1_result, s->cs1_packet);
+        StrCat(out, detail);
+    }
 }

@@ -6,8 +6,8 @@
  * protocol, bootstrap, terrain-cache, prediction and dialogue logic is
  * shared unchanged from lynx-client/src, and the login identity record from
  * amiga-client/src/identity.c. This file is the Palm's flow and game loop,
- * gfx.c its screen, and net.c its transport: TCP through FujiNet's N1:
- * device, over the selected cradle transport.
+ * gfx.c its screen, and net.c its transport: TCP through installed NioLib
+ * using the transport selected in NIO Config.
  *
  * The game runs inside the Palm event loop: every pass takes one event (or a
  * nilEvent after a tick) and then runs one game_step(). Timers run on
@@ -19,7 +19,6 @@
 
 #include "bootstrap.h"
 #include "dlgmodal.h"
-#include "fn_types.h"
 #include "gfx.h"
 #include "identity.h"
 #include "net.h"
@@ -107,7 +106,7 @@ typedef struct {
     char host[HOST_LEN];
     char name[NAME_MAX + 1];
     char record[RECORD_LEN];    /* identity_format(): name,token,host */
-    UInt8 link;
+    UInt8 reserved_link;      /* old link preference; NIO Config now owns it */
     UInt8 buttons;
 } RealmPrefs;
 
@@ -115,7 +114,7 @@ typedef struct {
     char host[HOST_LEN];
     char name[NAME_MAX + 1];
     char record[RECORD_LEN];
-    UInt8 link;
+    UInt8 reserved_link;      /* old link preference; NIO Config now owns it */
 } RealmPrefsV2;
 
 typedef struct {
@@ -124,9 +123,6 @@ typedef struct {
     char record[RECORD_LEN];
 } RealmPrefsV1;
 
-static const char *const link_names[NET_LINK_COUNT] = {
-    "Legacy cradle", "USB Library", "BuiltIn SerLib", "Serial Library"
-};
 static const char *const button_names[BUTTONS_COUNT] = {
     "Prism", "Original"
 };
@@ -226,7 +222,7 @@ static void show_error(const char *what, const char *detail)
 
 static void show_link_error(const char *what)
 {
-    char detail[64];
+    char detail[NET_ERROR_TEXT_CAP];
 
     net_error_text(&link, detail);
     show_error(what, detail);
@@ -243,7 +239,7 @@ static Int16 boot_y = BOOT_TOP;
 static void boot_title(void)
 {
     static const char title[] = "FUJINET REALMS";
-    const char *sub = "Palm OS  -  FujiNet N1:";
+    const char *sub = "Palm OS  -  FujiNet NIO";
     Int16 sub_len = StrLen(sub);
     FontID old;
 
@@ -1252,9 +1248,9 @@ static void update_hud(void)
     }
     if (hud_dirty || game.quest_dirty) {
         if (show_diag)
-            StrPrintF(line, "@%u,%u RX%lu TX%lu P%lu C%lu R%lu X%lu L%u",
+            StrPrintF(line, "@%u,%u RX%lu TX%lu P%lu C%lu R%lu X%lu E%u",
                       game.player_x, game.player_y, link.rx_total, link.tx_total,
-                      link.polls, corrections, resyncs, bad_frames, link.lost);
+                      link.polls, corrections, resyncs, bad_frames, link.failures);
         gfx_hud_line(3, show_diag ? line :
                      game.quest_seen && game.quest_id ? game.quest_text : "");
         game.quest_dirty = 0;
@@ -1438,7 +1434,7 @@ static void leave_to_setup(void)
 
 static void lose_connection(void)
 {
-    char detail[64];
+    char detail[NET_ERROR_TEXT_CAP];
 
     net_error_text(&link, detail);
     stop_game();
@@ -1775,7 +1771,7 @@ static void trim(char *s)
 static void setup_play(FormType *form)
 {
     char name[16];
-    char error[48];
+    char error[64];
 
     get_field_text(form, SetupNameField, name, sizeof name);
     get_field_text(form, SetupServerField, prefs.host, sizeof prefs.host);
@@ -1788,13 +1784,9 @@ static void setup_play(FormType *form)
         set_status(form, "Enter a server.");
         return;
     }
-    if (net_init(prefs.link) != 0) {
-        if (prefs.link == NET_LINK_LEGACY && net_link_error() == 0)
-            set_status(form, "Legacy needs Palm OS 3.3+.");
-        else {
-            StrPrintF(error, "Link open failed (error %x).", net_link_error());
-            set_status(form, error);
-        }
+    if (net_init() != 0) {
+        net_init_error_text(error);
+        show_error("Could not open NioLib.", error);
         return;
     }
     StrCopy(prefs.name, name);
@@ -1812,9 +1804,7 @@ static void setup_show(FormType *form)
 {
     set_field_text(form, SetupNameField, prefs.name);
     set_field_text(form, SetupServerField, prefs.host);
-    LstSetSelection(FrmGetObjectPtr(form, FrmGetObjectIndex(form, SetupLinkList)), prefs.link);
-    CtlSetLabel(FrmGetObjectPtr(form, FrmGetObjectIndex(form, SetupLinkTrigger)),
-                (char *)link_names[prefs.link]);
+    net_done(); /* Release the foreground session when returning to setup. */
     LstSetSelection(FrmGetObjectPtr(form, FrmGetObjectIndex(form, SetupButtonsList)),
                     prefs.buttons);
     CtlSetLabel(FrmGetObjectPtr(form, FrmGetObjectIndex(form, SetupButtonsTrigger)),
@@ -1839,12 +1829,6 @@ static Boolean SetupHandleEvent(EventType *event)
         }
         break;
     case popSelectEvent:
-        if (event->data.popSelect.controlID == SetupLinkTrigger) {
-            Int16 selected = event->data.popSelect.selection;
-            if (selected >= 0 && selected < NET_LINK_COUNT)
-                prefs.link = (UInt8)selected;
-            return false;
-        }
         if (event->data.popSelect.controlID == SetupButtonsTrigger) {
             Int16 selected = event->data.popSelect.selection;
             if (selected >= 0 && selected < BUTTONS_COUNT)
@@ -1949,15 +1933,6 @@ static void EventLoop(void)
     } while (1);
 }
 
-/* The Serial Manager with SrmOpen first shipped in Palm OS 3.3. */
-static Boolean has_new_serial_manager(void)
-{
-    UInt32 value;
-
-    return FtrGet(sysFileCSerialMgr, sysFtrNewSerialPresent, &value) == errNone &&
-           value != 0;
-}
-
 static void load_prefs(void)
 {
     UInt16 size = sizeof prefs;
@@ -1966,21 +1941,17 @@ static void load_prefs(void)
     MemSet(&prefs, sizeof prefs, 0);
     version = PrefGetAppPreferences(CREATOR, PREFS_ID, &prefs, &size, true);
     if (version == 1 && size == sizeof(RealmPrefsV1)) {
-        prefs.link = NET_LINK_LEGACY;
         prefs.buttons = BUTTONS_ORIGINAL;
     } else if (version == 2 && size == sizeof(RealmPrefsV2)) {
         prefs.buttons = BUTTONS_ORIGINAL;
     } else if (version != PREFS_VERSION || size != sizeof prefs) {
         MemSet(&prefs, sizeof prefs, 0);
         StrCopy(prefs.host, SERVER_HOST);
-        prefs.link = has_new_serial_manager() ? NET_LINK_LEGACY : NET_LINK_USB;
         prefs.buttons = BUTTONS_PRISM;
     }
     prefs.host[HOST_LEN - 1] = '\0';
     prefs.name[NAME_MAX] = '\0';
     prefs.record[RECORD_LEN - 1] = '\0';
-    if (prefs.link >= NET_LINK_COUNT)
-        prefs.link = has_new_serial_manager() ? NET_LINK_LEGACY : NET_LINK_USB;
     if (prefs.buttons >= BUTTONS_COUNT)
         prefs.buttons = BUTTONS_PRISM;
 }

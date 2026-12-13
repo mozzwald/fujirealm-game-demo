@@ -1,4 +1,4 @@
-# FujiRealm Palm client (FN Realm): FujiNet N1: over a selected Palm link.
+# FujiRealm Palm client (FN Realm): TCP through installed NioLib.
 #
 #   make                        build/FujiRealm.prc
 #   make SERVER_HOST=my.host    bake another default server in (same variables
@@ -7,38 +7,36 @@
 #   make install FUJINET=ip     queue the .prc on FujiNet's SD card over WebDAV;
 #                               the next HotSync installs it
 #
-# Builds in a Palm toolchain Docker image with the FujiBus code from
-# Texas Hold'em and the selectable port driver in src/fnlink.c. The protocol,
-# bootstrap, terrain-cache, prediction and dialogue code is compiled straight
-# from ../lynx-client/src and the identity record from ../amiga-client/src,
-# so the clients share one copy of it. Art is converted on the host (the
-# image has no Python).
+# Uses palmdev-toolchain/palm-build and the current NioLib client archive.
+# Shared game sources remain in the Lynx and Amiga client directories.
 
 -include config.mk
 
 SERVER_HOST ?= fujinet.online
 HYBRID_SERVER_PORT ?= 9000
 LOGIN_SERVER_PORT ?= 9010
-FUJINET_HOLDEM ?= $(abspath ../../../fujinet-texasHoldEm)
+NIO_LIB ?= $(HOME)/nio/fujinet-nio-lib
+PALMDEV_TOOLCHAIN ?= $(HOME)/nio/palmdev-toolchain
+PALMOS_SDK_VERSION ?= 3.5
+# The wrapper must mount both this repository and the external NIO checkout.
+NIO_WORKSPACE ?= $(shell python3 -c 'import os; print(os.path.commonpath([os.path.abspath(".."), os.path.abspath("$(NIO_LIB)")]))')
 FUJINET ?= fujinet.local
 # 2: four greys (any Palm OS 3.x device: III, IIIx, V, m100...);
 # 1: the 1-bit tileset on the default black-and-white screen;
 # 8: the Lynx's colour art on a colour Palm (OS 3.5 and later: IIIc, m505...).
 # The .prc is also copied to build/FujiRealm-<depth>bpp.prc.
 GFX_DEPTH ?= 2
-IMAGE ?= fujinet-palm-toolchain
 
 APP := FujiRealm
 NAME := "FN Realm"
 CREATOR := ADFR
 
-REPO := $(abspath ..)
 ART_JSON := ../lynx-client/art/lynx_tileset.json
 GENERATED := build/art/palm_art.c build/art/palm_art.h build/icon.bmp \
 	build/icon-small.bmp
 
-DOCKER := docker run --rm --platform linux/amd64 -v $(REPO):/src \
-	-v $(abspath $(FUJINET_HOLDEM)):/fnlegacy:ro -w /src/palm-client $(IMAGE)
+# Paths passed to the build command use palm-build's /workspace mount.
+CONTAINER_NIO := /workspace/$(shell realpath --relative-to="$(NIO_WORKSPACE)" "$(NIO_LIB)")
 
 all: build/$(APP).prc
 	@cp build/$(APP).prc build/$(APP)-$(GFX_DEPTH)bpp.prc
@@ -47,7 +45,10 @@ all: build/$(APP).prc
 # Always rebuilt: the whole app compiles in seconds, and this way a changed
 # SERVER_HOST or the transport checkout can never leave a stale binary.
 build/$(APP).prc: $(GENERATED) FORCE
-	$(DOCKER) make --no-print-directory palm SERVER_HOST=$(SERVER_HOST) \
+	"$(PALMDEV_TOOLCHAIN)/palm-build" --sdk $(PALMOS_SDK_VERSION) \
+		--workspace "$(NIO_WORKSPACE)" --project "$(CURDIR)" -- \
+		make --no-print-directory palm NIO_LIB="$(CONTAINER_NIO)" \
+		PALMOS_SDK_VERSION=$(PALMOS_SDK_VERSION) SERVER_HOST=$(SERVER_HOST) \
 		HYBRID_SERVER_PORT=$(HYBRID_SERVER_PORT) \
 		LOGIN_SERVER_PORT=$(LOGIN_SERVER_PORT) GFX_DEPTH=$(GFX_DEPTH)
 
@@ -77,28 +78,46 @@ clean:
 	rm -rf build
 
 # ---- Inside the Palm toolchain image ---------------------------------
-COMMON := /fnlegacy/palm/common
+# Keep every generated NIO object inside this app's ignored build directory.
+NIO_BUILD := $(CURDIR)/build/nio-sdk-$(PALMOS_SDK_VERSION)
+NIO_CLIENT := $(NIO_BUILD)/libniolib-client.a
 SHARED := ../lynx-client/src
 CC := m68k-palmos-gcc
-CFLAGS := -Os -Wall -palmos3.5 -Isrc -I$(SHARED) -I../amiga-client/src \
-	-Ibuild/art -I$(COMMON) \
-	'-DAPP_CREATOR_STR="$(CREATOR)"' \
+CFLAGS := -Os -Wall -Werror -palmos$(PALMOS_SDK_VERSION) -Isrc -I$(SHARED) -I../amiga-client/src \
+	-Ibuild/art -I$(NIO_LIB)/include/palmos -I$(NIO_LIB)/include \
+	"-DAPP_CREATOR='$(CREATOR)'" \
 	-D'SERVER_HOST="$(SERVER_HOST)"' -DHYBRID_SERVER_PORT=$(HYBRID_SERVER_PORT) \
 	-DLOGIN_SERVER_PORT=$(LOGIN_SERVER_PORT) -DGFX_DEPTH=$(GFX_DEPTH)
-SOURCES := src/$(APP).c src/gfx.c src/net.c src/fnlink.c \
+SOURCES := src/$(APP).c src/gfx.c src/net.c \
 	$(SHARED)/bootstrap.c $(SHARED)/rt_state.c $(SHARED)/predict.c \
-	$(SHARED)/dlgmodal.c ../amiga-client/src/identity.c \
-	$(COMMON)/fujibus.c $(COMMON)/fnnet.c
+	$(SHARED)/dlgmodal.c ../amiga-client/src/identity.c
 
 palm:
+	$(MAKE) -C "$(NIO_LIB)" -f makefiles/palmos-shared.mk \
+		B="$(NIO_BUILD)" "$(NIO_CLIENT)" PALMOS_SDK_VERSION=$(PALMOS_SDK_VERSION)
 	mkdir -p build/rsc build/obj
+	rm -f build/obj/*.o
 	@for f in $(SOURCES); do \
 		$(CC) $(CFLAGS) -c $$f -o build/obj/$$(basename $$f .c).o || exit 1; \
 	done
-	sh tools/check_segments.sh build/obj/*.o
-	$(CC) $(CFLAGS) -o build/$(APP) build/obj/*.o
+	@mkdir -p build/nio-check
+	rm -f build/nio-check/*.o
+	cd build/nio-check && m68k-palmos-ar x "$(NIO_CLIENT)"
+	sh tools/check_segments.sh build/obj/*.o build/nio-check/*.o
+	$(CC) $(CFLAGS) -Wl,-Map,build/$(APP).map -o build/$(APP) build/obj/*.o $(NIO_CLIENT)
+	m68k-palmos-size build/$(APP) | awk 'NR == 2 && $$1 >= 32768 { print "Palm code segment exceeds 32 KB"; exit 1 }'
 	cd build/rsc && rm -f *.bin && pilrc -q -I ../../src -I .. ../../src/$(APP).rcp .
 	build-prc -n $(NAME) -c $(CREATOR) -o build/$(APP).prc build/$(APP) build/rsc/*.bin
 	m68k-palmos-size build/$(APP)
 
 .PHONY: all install clean palm FORCE
+
+# Native tests exercise the actual transport adapter against scripted NIO calls.
+HOST_CC ?= cc
+test:
+	mkdir -p build/tests
+	$(HOST_CC) -std=c99 -Wall -Wextra -Werror -Itests/stubs -Isrc \
+		-I$(NIO_LIB)/include src/net.c tests/net_test.c -o build/tests/net_test
+	build/tests/net_test
+
+.PHONY: test
