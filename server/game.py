@@ -70,6 +70,8 @@ from .protocol import (
     Snapshot,
     WINDOW_H,
     WINDOW_W,
+    DEFAULT_WINDOW,
+    WindowGeometry,
     Window,
 )
 from .items import (
@@ -3321,11 +3323,13 @@ class GameState:
             tile_id=tile_id,
         )
 
-    def snapshot_for_window(self, origin_x: int, origin_y: int, token: int | None = None) -> Snapshot:
+    def snapshot_for_window(
+        self, origin_x: int, origin_y: int, token: int | None = None, *, geom: WindowGeometry = DEFAULT_WINDOW
+    ) -> Snapshot:
         player = self.player_for(token)
         self._sync_player_entity(player)
-        beavers = self.legacy_beaver_snapshots_for_window(origin_x, origin_y, token=player.token)
-        tile_x, tile_y, tile_id = self._snapshot_tile_update(player, origin_x, origin_y)
+        beavers = self.legacy_beaver_snapshots_for_window(origin_x, origin_y, token=player.token, geom=geom)
+        tile_x, tile_y, tile_id = self._snapshot_tile_update(player, origin_x, origin_y, geom=geom)
         return Snapshot(
             tick=self.tick,
             player_x=player.x,
@@ -3346,17 +3350,19 @@ class GameState:
         player: PlayerState,
         origin_x: int | None = None,
         origin_y: int | None = None,
+        *,
+        geom: WindowGeometry = DEFAULT_WINDOW,
     ) -> tuple[int, int, int]:
         tile_x = tile_y = tile_id = 0
         if self._tile_update_on_map(player.map_id):
             _, tx, ty, tid = self.tile_update
-            if origin_x is None or self._in_window(tx, ty, origin_x, origin_y):
+            if origin_x is None or self._in_window(tx, ty, origin_x, origin_y, geom):
                 return tx, ty, tid
             return 0, 0, 0
         world = self.world_for(player.map_id)
         if world.tile(player.x, player.y) != HERB:
             return 0, 0, 0
-        if origin_x is not None and not self._in_window(player.x, player.y, origin_x, origin_y):
+        if origin_x is not None and not self._in_window(player.x, player.y, origin_x, origin_y, geom):
             return 0, 0, 0
         return player.x, player.y, HERB
 
@@ -3367,6 +3373,8 @@ class GameState:
         origin_y: int,
         limit: int = REALTIME_DEFAULT_REMOTE_PLAYERS,
         active_tokens: set[int] | None = None,
+        *,
+        geom: WindowGeometry = DEFAULT_WINDOW,
     ) -> tuple[RemotePlayerRecord, ...]:
         limit = max(0, min(limit, REALTIME_MAX_REMOTE_PLAYERS_SUPPORTED))
         me = self.players[token]
@@ -3376,7 +3384,7 @@ class GameState:
             if other_token != token
             and (active_tokens is None or other_token in active_tokens)
             and player.map_id == me.map_id
-            and self._in_window(player.x, player.y, origin_x, origin_y)
+            and self._in_window(player.x, player.y, origin_x, origin_y, geom)
         ]
         candidates.sort(key=lambda p: (abs(p.x - me.x) + abs(p.y - me.y), p.token))
 
@@ -3392,7 +3400,9 @@ class GameState:
             for p in candidates[:limit]
         )
 
-    def item_drops_near(self, token: int, origin_x: int, origin_y: int) -> tuple[ItemDropRecord, ...]:
+    def item_drops_near(
+        self, token: int, origin_x: int, origin_y: int, *, geom: WindowGeometry = DEFAULT_WINDOW
+    ) -> tuple[ItemDropRecord, ...]:
         player = self.players[token]
         candidates = [
             entity
@@ -3401,7 +3411,7 @@ class GameState:
             and entity.map_id == player.map_id
             and entity.is_live
             and self.entity_visible_to_player(entity, player)
-            and self._in_window(entity.x, entity.y, origin_x, origin_y)
+            and self._in_window(entity.x, entity.y, origin_x, origin_y, geom)
         ]
         candidates.sort(key=lambda e: (abs(e.x - player.x) + abs(e.y - player.y), e.entity_id))
         return tuple(
@@ -3530,38 +3540,43 @@ class GameState:
     # ------------------------------------------------------------------
     # Terrain windows (per player)
 
-    def window(self, token: int | None = None) -> Window:
-        origin_x, origin_y = self.window_origin(token)
-        return self.window_at(origin_x, origin_y, token)
+    def window(self, token: int | None = None, *, geom: WindowGeometry = DEFAULT_WINDOW) -> Window:
+        origin_x, origin_y = self.window_origin(token, geom=geom)
+        return self.window_at(origin_x, origin_y, token, geom=geom)
 
-    def window_at(self, origin_x: int, origin_y: int, token: int | None = None) -> Window:
+    def window_at(
+        self, origin_x: int, origin_y: int, token: int | None = None, *, geom: WindowGeometry = DEFAULT_WINDOW
+    ) -> Window:
         player = self.player_for(token)
         world = self.world_for(player.map_id)
-        tiles = world.window_tiles(origin_x, origin_y, WINDOW_W, WINDOW_H)
+        width, height = geom.width, geom.height
+        tiles = world.window_tiles(origin_x, origin_y, width, height)
         return Window(
             tick=self.tick,
             origin_x=origin_x,
             origin_y=origin_y,
-            width=WINDOW_W,
-            height=WINDOW_H,
-            tiles=self._tiles_with_static_npcs(player, origin_x, origin_y, WINDOW_W, WINDOW_H, tiles),
+            width=width,
+            height=height,
+            tiles=self._tiles_with_static_npcs(player, origin_x, origin_y, width, height, tiles),
         )
 
-    def window_row_tiles(self, origin_x: int, origin_y: int, token: int | None = None) -> bytes:
+    def window_row_tiles(
+        self, origin_x: int, origin_y: int, token: int | None = None, *, geom: WindowGeometry = DEFAULT_WINDOW
+    ) -> bytes:
         # Takes token, not map_id: a resync row must reflect the player's own
         # bridge state, so map_id alone cannot decide water vs road (plan 17.5).
         player = self.player_for(token)
         world = self.world_for(player.map_id)
-        tiles = world.window_tiles(origin_x, origin_y, WINDOW_W, 1)
-        return self._tiles_with_static_npcs(player, origin_x, origin_y, WINDOW_W, 1, tiles)
+        tiles = world.window_tiles(origin_x, origin_y, geom.width, 1)
+        return self._tiles_with_static_npcs(player, origin_x, origin_y, geom.width, 1, tiles)
 
-    def window_origin(self, token: int | None = None) -> tuple[int, int]:
+    def window_origin(self, token: int | None = None, *, geom: WindowGeometry = DEFAULT_WINDOW) -> tuple[int, int]:
         player = self.player_for(token)
         world = self.world_for(player.map_id)
-        origin_x = player.x - (WINDOW_W // 2)
-        origin_y = player.y - (WINDOW_H // 2)
-        origin_x = max(0, min(origin_x, world.width - WINDOW_W))
-        origin_y = max(0, min(origin_y, world.height - WINDOW_H))
+        origin_x = player.x - (geom.width // 2)
+        origin_y = player.y - (geom.height // 2)
+        origin_x = max(0, min(origin_x, world.width - geom.width))
+        origin_y = max(0, min(origin_y, world.height - geom.height))
         return origin_x, origin_y
 
     def needs_window(self, origin_x: int, origin_y: int, token: int | None = None) -> bool:
@@ -3595,9 +3610,9 @@ class GameState:
         return origin_x, origin_y
 
     def next_window_origin_toward_player(
-        self, origin_x: int, origin_y: int, token: int | None = None
+        self, origin_x: int, origin_y: int, token: int | None = None, *, geom: WindowGeometry = DEFAULT_WINDOW
     ) -> tuple[int, int]:
-        target_x, target_y = self.window_origin(token)
+        target_x, target_y = self.window_origin(token, geom=geom)
         if origin_x < target_x:
             return origin_x + 1, origin_y
         if origin_x > target_x:
@@ -3608,8 +3623,10 @@ class GameState:
             return origin_x, origin_y - 1
         return origin_x, origin_y
 
-    def window_origin_matches_player(self, origin_x: int, origin_y: int, token: int | None = None) -> bool:
-        return (origin_x, origin_y) == self.window_origin(token)
+    def window_origin_matches_player(
+        self, origin_x: int, origin_y: int, token: int | None = None, *, geom: WindowGeometry = DEFAULT_WINDOW
+    ) -> bool:
+        return (origin_x, origin_y) == self.window_origin(token, geom=geom)
 
     def edge_window(
         self,
@@ -3618,54 +3635,57 @@ class GameState:
         new_origin_x: int,
         new_origin_y: int,
         token: int | None = None,
+        *,
+        geom: WindowGeometry = DEFAULT_WINDOW,
     ) -> Window:
         player = self.player_for(token)
         world = self.world_for(player.map_id)
+        width, height = geom.width, geom.height
         if new_origin_x > old_origin_x:
-            x = old_origin_x + WINDOW_W
-            tiles = world.window_tiles(x, old_origin_y, 1, WINDOW_H)
+            x = old_origin_x + width
+            tiles = world.window_tiles(x, old_origin_y, 1, height)
             return Window(
                 self.tick,
                 x,
                 old_origin_y,
                 1,
-                WINDOW_H,
-                self._tiles_with_static_npcs(player, x, old_origin_y, 1, WINDOW_H, tiles),
+                height,
+                self._tiles_with_static_npcs(player, x, old_origin_y, 1, height, tiles),
             )
         if new_origin_x < old_origin_x:
             x = new_origin_x
-            tiles = world.window_tiles(x, old_origin_y, 1, WINDOW_H)
+            tiles = world.window_tiles(x, old_origin_y, 1, height)
             return Window(
                 self.tick,
                 x,
                 old_origin_y,
                 1,
-                WINDOW_H,
-                self._tiles_with_static_npcs(player, x, old_origin_y, 1, WINDOW_H, tiles),
+                height,
+                self._tiles_with_static_npcs(player, x, old_origin_y, 1, height, tiles),
             )
         if new_origin_y > old_origin_y:
-            y = old_origin_y + WINDOW_H
-            tiles = world.window_tiles(old_origin_x, y, WINDOW_W, 1)
+            y = old_origin_y + height
+            tiles = world.window_tiles(old_origin_x, y, width, 1)
             return Window(
                 self.tick,
                 old_origin_x,
                 y,
-                WINDOW_W,
+                width,
                 1,
-                self._tiles_with_static_npcs(player, old_origin_x, y, WINDOW_W, 1, tiles),
+                self._tiles_with_static_npcs(player, old_origin_x, y, width, 1, tiles),
             )
         if new_origin_y < old_origin_y:
             y = new_origin_y
-            tiles = world.window_tiles(old_origin_x, y, WINDOW_W, 1)
+            tiles = world.window_tiles(old_origin_x, y, width, 1)
             return Window(
                 self.tick,
                 old_origin_x,
                 y,
-                WINDOW_W,
+                width,
                 1,
-                self._tiles_with_static_npcs(player, old_origin_x, y, WINDOW_W, 1, tiles),
+                self._tiles_with_static_npcs(player, old_origin_x, y, width, 1, tiles),
             )
-        return self.window_at(old_origin_x, old_origin_y, token)
+        return self.window_at(old_origin_x, old_origin_y, token, geom=geom)
 
     def _tiles_with_static_npcs(
         self,
@@ -3741,10 +3761,12 @@ class GameState:
             patched[(by - origin_y) * width + (bx - origin_x)] = WATER
         return bytes(patched) if patched is not None else tiles
 
-    def _in_window(self, x: int, y: int, origin_x: int, origin_y: int) -> bool:
+    def _in_window(
+        self, x: int, y: int, origin_x: int, origin_y: int, geom: WindowGeometry = DEFAULT_WINDOW
+    ) -> bool:
         return (
-            origin_x <= x < origin_x + WINDOW_W
-            and origin_y <= y < origin_y + WINDOW_H
+            origin_x <= x < origin_x + geom.width
+            and origin_y <= y < origin_y + geom.height
         )
 
     # ------------------------------------------------------------------
@@ -4555,7 +4577,12 @@ class GameState:
         return False
 
     def legacy_beaver_snapshots_for_window(
-        self, origin_x: int | None = None, origin_y: int | None = None, token: int | None = None
+        self,
+        origin_x: int | None = None,
+        origin_y: int | None = None,
+        token: int | None = None,
+        *,
+        geom: WindowGeometry = DEFAULT_WINDOW,
     ) -> tuple[BeaverSnapshot, ...]:
         player = self.player_for(token)
         snapshots = []
@@ -4574,7 +4601,9 @@ class GameState:
                 continue
             if not self.entity_visible_to_player(entity, player):
                 continue
-            if origin_x is not None and origin_y is not None and not self._in_window(entity.x, entity.y, origin_x, origin_y):
+            if origin_x is not None and origin_y is not None and not self._in_window(
+                entity.x, entity.y, origin_x, origin_y, geom
+            ):
                 continue
             snapshots.append(entity)
         snapshots.sort(

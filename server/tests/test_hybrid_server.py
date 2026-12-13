@@ -9,6 +9,7 @@ from contextlib import redirect_stdout
 from server.hybrid_server import (
     BOOTSTRAP_TOKEN_TTL,
     CLIENT_LINK_PROFILES,
+    LINK_PROFILE_ATARI_2600,
     LINK_PROFILE_DEFAULT,
     LINK_PROFILE_LYNX_COMLYNX,
     FujiRealmHybridServer,
@@ -18,8 +19,11 @@ from server.hybrid_server import (
 from server.login_server import SessionStore
 from server.protocol import (
     REALTIME_PREAMBLE,
+    DEFAULT_WINDOW,
     WINDOW_H,
+    WINDOW_ROW_MAX_TILES,
     WINDOW_W,
+    WindowGeometry,
     _normalize_realtime,
     AuthPacket,
     Hello,
@@ -364,6 +368,25 @@ class HybridServerTest(unittest.TestCase):
         self.assertEqual(profile.burst_bytes, 384)
         self.assertEqual(profile.resync_row_budget, 2)
         self.assertEqual(profile.edge_budget, 3)
+        self.assertEqual((profile.window.width, profile.window.height), (32, 24))
+        self.assertTrue(profile.bootstrap_window)
+
+    def test_link_profile_atari2600_matches_its_constants(self):
+        self.assertEqual(LINK_PROFILE_ATARI_2600, 3)
+        profile = CLIENT_LINK_PROFILES[LINK_PROFILE_ATARI_2600]
+        self.assertEqual(profile.byte_rate, 1229.0)
+        self.assertEqual(profile.burst_bytes, 236)
+        self.assertEqual(profile.resync_row_budget, 1)
+        self.assertEqual((profile.window.width, profile.window.height), (24, 16))
+        self.assertFalse(profile.bootstrap_window)
+        for profile_id in (0, 1, 2):
+            other = CLIENT_LINK_PROFILES[profile_id]
+            self.assertEqual((other.window.width, other.window.height), (32, 24))
+            self.assertTrue(other.bootstrap_window)
+        for profile in CLIENT_LINK_PROFILES.values():
+            # RESYNC_REQUEST's rows_have is 24 bits; a WINDOW_ROW holds 50 tiles.
+            self.assertLessEqual(profile.window.height, 24)
+            self.assertLessEqual(profile.window.width, WINDOW_ROW_MAX_TILES)
 
     def test_apply_link_profile_unknown_id_falls_back_to_default(self):
         self.server = FujiRealmHybridServer("127.0.0.1", 0)
@@ -1132,11 +1155,11 @@ class HybridServerTest(unittest.TestCase):
         world = decode_world_state(self._recv_packet_of_type(new_client, {RealtimeType.WORLD_STATE}))
         self.assertEqual((world.player_x, world.player_y), (13, 10))
 
-    def _collect_window_rows(self, client, expected=WINDOW_H):
+    def _collect_window_rows(self, client, expected=WINDOW_H, width=WINDOW_W):
         rows = []
         while len(rows) < expected:
             packet = self._recv_packet_of_type(client, {RealtimeType.WINDOW_ROW})
-            rows.append(decode_window_row(packet))
+            rows.append(decode_window_row(packet, width=width))
         return rows
 
     def _commit_window_rows(self, client, rows, map_id, seq=1):
@@ -1184,7 +1207,7 @@ class HybridServerTest(unittest.TestCase):
         )
         self.assertEqual((world_state.player_x, world_state.player_y), spot)
 
-    def _ack_edges_until(self, client, origin, target, seq=100, deadline_s=4.0):
+    def _ack_edges_until(self, client, origin, target, seq=100, deadline_s=4.0, geom=DEFAULT_WINDOW):
         # Model a live client: apply each acknowledged cache step (deriving
         # the new origin from the strip geometry), ACK it, and repeat until
         # the window origin reaches the target. Retransmits are re-ACKed.
@@ -1196,11 +1219,11 @@ class HybridServerTest(unittest.TestCase):
             packet = self._recv_packet_of_type(client, {RealtimeType.TERRAIN_EDGE})
             edge = decode_terrain_edge(packet)
             if edge.revision != last_revision:
-                if edge.width == 1 and edge.origin_x == origin[0] + WINDOW_W:
+                if edge.width == 1 and edge.origin_x == origin[0] + geom.width:
                     origin[0] += 1
                 elif edge.width == 1 and edge.origin_x == origin[0] - 1:
                     origin[0] -= 1
-                elif edge.height == 1 and edge.origin_y == origin[1] + WINDOW_H:
+                elif edge.height == 1 and edge.origin_y == origin[1] + geom.height:
                     origin[1] += 1
                 elif edge.height == 1 and edge.origin_y == origin[1] - 1:
                     origin[1] -= 1
@@ -1622,6 +1645,229 @@ class HybridServerTest(unittest.TestCase):
         )
         rows = self._collect_window_rows(client, expected=WINDOW_H)
         self.assertEqual([row.row_index for row in rows], list(range(WINDOW_H)))
+
+    # ------------------------------------------------------------------
+    # Atari 2600 link profile: a 24x16 window and no bootstrap window
+
+    ATARI_2600 = WindowGeometry(24, 16)
+
+    def _grass_near(self, near_x, near_y):
+        world = self.server.game.world_for(MAP_OVERWORLD)
+        for radius in range(0, 10):
+            for off_y in range(-radius, radius + 1):
+                for off_x in range(-radius, radius + 1):
+                    tile_x, tile_y = near_x + off_x, near_y + off_y
+                    if world.player_can_enter(tile_x, tile_y) and self.server.game.entity_at(
+                        MAP_OVERWORLD, tile_x, tile_y, blocking_only=True
+                    ) is None:
+                        return (tile_x, tile_y)
+        raise AssertionError("no enterable tile")
+
+    def _hello_on_socket(self, port, token, flags):
+        # The 2600 keeps its bootstrap socket for realtime, so read WELCOME a
+        # byte at a time and leave the stream where it is.
+        client = self._connect(port)
+        client.settimeout(2.0)
+        client.sendall(b"REGISTER" + encode_hello(Hello(flags=flags, seed=0, token=token)))
+        decoder = PacketStreamDecoder()
+        packets = []
+        while not any(packet.packet_type == PacketType.WELCOME for packet in packets):
+            packets.extend(decoder.feed(client.recv(1)))
+        return client, packets
+
+    def _login_2600(self, client, token, spot, auth_profile=LINK_PROFILE_ATARI_2600, seq=1):
+        """Run the 2600 login to ready; returns (player, window origin, next seq)."""
+        client.sendall(
+            REALTIME_PREAMBLE
+            + encode_auth(AuthPacket(seq=0, token=token, profile=auth_profile))
+            + player_state(seq, 255, 255)
+        )
+        change = decode_map_change(self._recv_packet_of_type(client, {RealtimeType.MAP_CHANGE}))
+        self.assertEqual((change.map_id, change.spawn_x, change.spawn_y), (MAP_OVERWORLD, *spot))
+        rows = self._collect_window_rows(client, expected=16, width=24)
+        self.assertEqual([row.row_index for row in rows], list(range(16)))
+        origin = (rows[0].origin_x, rows[0].origin_y)
+        self.assertEqual(origin, self.server.game.window_origin(token, geom=self.ATARI_2600))
+        for row in rows:
+            self.assertEqual(
+                row.tiles,
+                self.server.game.window_row_tiles(row.origin_x, row.origin_y, token, geom=self.ATARI_2600),
+            )
+        self._commit_window_rows(client, rows, MAP_OVERWORLD, seq=seq + 1)
+        ack = decode_window_commit_ack(self._recv_packet_of_type(client, {RealtimeType.WINDOW_COMMIT_ACK}))
+        self.assertEqual(ack.fill_id, rows[0].fill_id)
+        client.sendall(
+            player_state(seq + 2, *spot) + encode_map_ready(MapReadyPacket(seq + 3, MAP_OVERWORLD, *origin))
+        )
+        player = self.server.game.players[token]
+        deadline = time.monotonic() + 2.0
+        while player.transition_loading:
+            self.assertLess(time.monotonic(), deadline, "MAP_READY never cleared loading")
+            time.sleep(0.01)
+        return player, origin, seq + 4
+
+    def test_atari2600_hello_sends_welcome_and_no_window(self):
+        port = self._start_server(use_link_profiles=True)
+        client, packets = self._hello_on_socket(port, TOKEN_A, LINK_PROFILE_ATARI_2600)
+        self.assertEqual([packet.packet_type for packet in packets], [PacketType.WELCOME])
+        client.settimeout(0.4)
+        with self.assertRaises(socket.timeout):
+            client.recv(1)
+        session = next(sess for sess in self.server.sessions.values() if sess.bootstrap_done)
+        self.assertEqual(session.window, self.ATARI_2600)
+
+    def test_atari2600_login_is_a_map_transition(self):
+        port = self._start_server(use_link_profiles=True)
+        spot = self._grass_near(20, 50)
+        self._place_player(TOKEN_A, *spot)
+        client, _ = self._hello_on_socket(port, TOKEN_A, LINK_PROFILE_ATARI_2600)
+        player, origin, seq = self._login_2600(client, TOKEN_A, spot, auth_profile=0)
+        # The out-of-bounds placeholder never moved the player.
+        self.assertEqual((player.x, player.y), spot)
+        # Walking east steps the window a 1x16 column at a time, and no second
+        # fill follows the login's.
+        for step in range(1, 4):
+            client.sendall(player_state(seq, spot[0] + step, spot[1]))
+            seq += 1
+        target = (origin[0] + 3, origin[1])
+        edges = 0
+        cur = list(origin)
+        deadline = time.monotonic() + 4.0
+        while tuple(cur) != target:
+            self.assertLess(time.monotonic(), deadline)
+            packet = self._recv_realtime_packet(client)
+            self.assertNotEqual(packet[2], RealtimeType.WINDOW_ROW, "a second fill followed the login")
+            if packet[2] != RealtimeType.TERRAIN_EDGE:
+                continue
+            edge = decode_terrain_edge(packet)
+            self.assertEqual((edge.width, edge.height), (1, 16))
+            if edge.origin_x == cur[0] + 24:
+                cur[0] += 1
+                edges += 1
+            seq += 1
+            client.sendall(
+                encode_cache_step_ack(
+                    CacheStepAckPacket(seq=seq, revision=edge.revision, origin_x=cur[0], origin_y=cur[1])
+                )
+            )
+        self.assertEqual(edges, 3)
+
+    def test_atari2600_edges_south_are_24_wide_and_resend_identically(self):
+        port = self._start_server(use_link_profiles=True)
+        spot = self._grass_near(20, 50)
+        self._place_player(TOKEN_A, *spot)
+        client, _ = self._hello_on_socket(port, TOKEN_A, LINK_PROFILE_ATARI_2600)
+        player, origin, seq = self._login_2600(client, TOKEN_A, spot)
+        south = self._grass_near(spot[0], spot[1] + 1)
+        self.assertEqual(south[1], spot[1] + 1)
+        client.sendall(player_state(seq, *south))
+        first = self._recv_packet_of_type(client, {RealtimeType.TERRAIN_EDGE})
+        edge = decode_terrain_edge(first)
+        self.assertEqual((edge.origin_x, edge.origin_y, edge.width, edge.height), (origin[0], origin[1] + 16, 24, 1))
+        # Unacknowledged, it comes back byte for byte after the go-back-N timeout.
+        again = self._recv_packet_of_type(client, {RealtimeType.TERRAIN_EDGE})
+        self.assertEqual(again, first)
+
+    def test_atari2600_fill_nack_resends_only_missing_rows(self):
+        port = self._start_server(use_link_profiles=True)
+        spot = self._grass_near(20, 50)
+        self._place_player(TOKEN_A, *spot)
+        client, _ = self._hello_on_socket(port, TOKEN_A, LINK_PROFILE_ATARI_2600)
+        client.sendall(
+            REALTIME_PREAMBLE + encode_auth(AuthPacket(seq=0, token=TOKEN_A)) + player_state(1, 255, 255)
+        )
+        rows = self._collect_window_rows(client, expected=16, width=24)
+        have = 0xFFFF & ~((1 << 3) | (1 << 15))
+        client.sendall(
+            encode_resync_request(
+                ResyncRequestPacket(
+                    seq=2,
+                    origin_x=0,
+                    origin_y=0,
+                    fill_origin_x=rows[0].origin_x,
+                    fill_origin_y=rows[0].origin_y,
+                    rows_have=have,
+                    fill_id=rows[0].fill_id,
+                )
+            )
+        )
+        again = self._collect_window_rows(client, expected=2, width=24)
+        self.assertEqual([row.row_index for row in again], [3, 15])
+        # Nothing past the window's 16 rows follows.
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            self.assertNotEqual(self._recv_realtime_packet(client)[2], RealtimeType.WINDOW_ROW)
+
+    def test_atari2600_resync_origin_bounds_use_its_window(self):
+        self.server = FujiRealmHybridServer("127.0.0.1", 0)
+        session = self._profile_session(self.server)
+        self.server._apply_link_profile(session, LINK_PROFILE_ATARI_2600)
+        session.token = TOKEN_A
+        player = self.server.game.ensure_player(TOKEN_A)
+        player.x, player.y = 112, 88
+        session.window_origin = (100, 80)
+        # (100, 78) is a valid 24x16 origin (but not a 32x24 one): replay edges.
+        self.server._handle_resync_request(
+            session, ResyncRequestPacket(seq=1, origin_x=100, origin_y=78)
+        )
+        self.assertEqual(session.window_origin, (100, 78))
+        self.assertIsNone(session.resync_rows)
+        # (105, 0) is off the map for 24 wide: a full 16-row fill.
+        self.server._handle_resync_request(session, ResyncRequestPacket(seq=2, origin_x=105, origin_y=0))
+        self.assertEqual(session.resync_rows, list(range(16)))
+        self.assertEqual(session.fill_origin, (100, 80))
+
+    def test_atari2600_and_atari_sessions_each_get_their_window(self):
+        port = self._start_server(use_link_profiles=True)
+        spot_a = self._grass_near(20, 50)
+        spot_b = self._grass_near(30, 60)
+        # Atari (profile 0): the usual bootstrap, then realtime.
+        self._bootstrap(port, TOKEN_A)
+        atari = self._open_realtime(port, TOKEN_A, player_state(1, *spot_a), place=True)
+        self._recv_packet_of_type(atari, {RealtimeType.WORLD_STATE})
+        # 2600 with no HELLO: AUTH names its profile.
+        self._place_player(TOKEN_B, *spot_b)
+        vcs = self._connect(port)
+        vcs.settimeout(2.0)
+        vcs.sendall(b"REGISTER")
+        player_b, origin_b, seq_b = self._login_2600(vcs, TOKEN_B, spot_b)
+        self.assertEqual(self.server.realtime_by_token[TOKEN_B].window, self.ATARI_2600)
+        self.assertEqual(self.server.realtime_by_token[TOKEN_A].window, DEFAULT_WINDOW)
+        # A far teleport fills each window at its own size.
+        far = self._enterable_far_tile()
+        atari.sendall(player_state(2, *far))
+        rows_a = self._collect_window_rows(atari)
+        self.assertEqual(len(rows_a), 24)
+        self.assertTrue(all(len(row.tiles) == 32 for row in rows_a))
+        vcs.sendall(player_state(seq_b, *far))
+        rows_b = self._collect_window_rows(vcs, expected=16, width=24)
+        self.assertEqual([row.row_index for row in rows_b], list(range(16)))
+
+    def test_atari2600_same_socket_keeps_its_profile_after_another_hello(self):
+        port = self._start_server(use_link_profiles=True)
+        spot = self._grass_near(20, 50)
+        self._place_player(TOKEN_A, *spot)
+        client, _ = self._hello_on_socket(port, TOKEN_A, LINK_PROFILE_ATARI_2600)
+        # Another connection HELLOs the same token with the default profile.
+        self._bootstrap(port, TOKEN_A, flags=0)
+        self._login_2600(client, TOKEN_A, spot, auth_profile=0)
+        self.assertEqual(self.server.realtime_by_token[TOKEN_A].window, self.ATARI_2600)
+
+    def test_token_moves_from_atari2600_to_atari(self):
+        port = self._start_server(use_link_profiles=True)
+        spot = self._grass_near(20, 50)
+        self._place_player(TOKEN_A, *spot)
+        vcs, _ = self._hello_on_socket(port, TOKEN_A, LINK_PROFILE_ATARI_2600)
+        self._login_2600(vcs, TOKEN_A, spot)
+        # The same player signs in from an Atari: its session takes over with
+        # the default window.
+        self._bootstrap(port, TOKEN_A)
+        atari = self._open_realtime(port, TOKEN_A, player_state(1, *spot))
+        self._recv_packet_of_type(atari, {RealtimeType.WORLD_STATE})
+        self.assertEqual(self.server.realtime_by_token[TOKEN_A].window, DEFAULT_WINDOW)
+        atari.sendall(player_state(2, *self._enterable_far_tile()))
+        rows = self._collect_window_rows(atari)
+        self.assertTrue(all(len(row.tiles) == 32 for row in rows))
 
     def _enterable_far_tile(self):
         world = self.server.game.world_for(0)

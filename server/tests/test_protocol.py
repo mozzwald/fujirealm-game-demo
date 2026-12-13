@@ -23,6 +23,7 @@ from server.protocol import (
     RemotePlayersPacket,
     ResyncRequestPacket,
     WINDOW_W,
+    WINDOW_ROW_MAX_TILES,
     WindowRowPacket,
     decode_auth,
     decode_entity_delta,
@@ -406,6 +407,46 @@ class ProtocolTest(unittest.TestCase):
     def test_realtime_window_row_rejects_bad_tile_count(self):
         with self.assertRaises(PacketError):
             encode_window_row(WindowRowPacket(seq=1, origin_x=0, origin_y=0, row_index=0, tiles=bytes(8)))
+
+    def test_realtime_window_row_golden_bytes(self):
+        # Captured before window rows took a width: a 32-tile row's wire
+        # bytes must never move.
+        encoded = encode_window_row(WindowRowPacket(7, 10, 20, 3, bytes(range(32)), 5))
+        self.assertEqual(
+            encoded.hex(),
+            "062403102007050a140305220102030405060708090a0b0c0d0e0f"
+            "101112131415161718191a1b1c1d1e1f106f00",
+        )
+
+    def test_realtime_window_row_24_tiles_round_trip(self):
+        original = WindowRowPacket(seq=9, origin_x=100, origin_y=70, row_index=15, tiles=bytes(range(1, 25)))
+        encoded = encode_window_row(original, width=24)
+        self.assertEqual(_normalize_realtime(encoded)[3], 24)
+        self.assertEqual(decode_window_row(encoded, width=24), original)
+
+    def test_realtime_window_row_rejects_other_width(self):
+        narrow = encode_window_row(
+            WindowRowPacket(seq=1, origin_x=0, origin_y=0, row_index=0, tiles=bytes(range(24))), width=24
+        )
+        wide = encode_window_row(
+            WindowRowPacket(seq=1, origin_x=0, origin_y=0, row_index=0, tiles=bytes(range(32)))
+        )
+        with self.assertRaises(PacketError):
+            decode_window_row(narrow)
+        with self.assertRaises(PacketError):
+            decode_window_row(wide, width=24)
+        with self.assertRaises(PacketError):
+            encode_window_row(WindowRowPacket(1, 0, 0, 0, bytes(32)), width=24)
+        with self.assertRaises(PacketError):
+            encode_window_row(
+                WindowRowPacket(1, 0, 0, 0, bytes(WINDOW_ROW_MAX_TILES + 1)), width=WINDOW_ROW_MAX_TILES + 1
+            )
+
+    def test_auth_profile_byte(self):
+        # Profile 0 is a trailing zero, so an old client's AUTH is unchanged.
+        self.assertEqual(encode_auth(AuthPacket(9, 0x12345678)).hex(), "0404030d0209077856341234af00")
+        self.assertEqual(decode_auth(encode_auth(AuthPacket(9, 0x12345678))).profile, 0)
+        self.assertEqual(decode_auth(encode_auth(AuthPacket(9, 0x12345678, 3))), AuthPacket(9, 0x12345678, 3))
 
     def test_realtime_sequence_delta_handles_wrap(self):
         self.assertGreater(seq_delta(1, 0), 0)
