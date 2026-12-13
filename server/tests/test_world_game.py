@@ -38,7 +38,7 @@ from server.game import (
     xp_needed_for_next_level,
 )
 from server.items import ITEM_GOLD, ITEM_OIL_SAMPLE, ITEM_RUST_SAMPLE, ITEM_STICKS, Inventory, MAX_INVENTORY_SLOTS
-from server.protocol import InputIntent, PlayerStatePacket
+from server.protocol import InputIntent, PlayerStatePacket, WindowGeometry
 from server.quests import (
     BLACKWATER_REWARD_GOLD,
     BLACKWATER_REWARD_XP,
@@ -1395,6 +1395,53 @@ class WorldGameTest(unittest.TestCase):
         self.assertEqual((window.width, window.height), (32, 24))
         self.assertEqual((window.origin_x, window.origin_y), (4, 8))
         self.assertEqual(len(window.tiles), 768)
+
+    def test_window_geometry_24x16_centers_and_clamps(self):
+        game = GameState(seed=1, world=World())
+        geom = WindowGeometry(24, 16)
+        game.player.x, game.player.y = 50, 40
+        self.assertEqual(game.window_origin(geom=geom), (38, 32))
+        window = game.window(geom=geom)
+        self.assertEqual((window.width, window.height, len(window.tiles)), (24, 16, 384))
+        self.assertEqual(len(game.window_row_tiles(38, 32, geom=geom)), 24)
+        game.player.x, game.player.y = 1, 1
+        self.assertEqual(game.window_origin(geom=geom), (0, 0))
+        game.player.x, game.player.y = 127, 95
+        self.assertEqual(game.window_origin(geom=geom), (104, 80))
+
+    def test_window_geometry_24x16_edges(self):
+        game = GameState(seed=1, world=World())
+        geom = WindowGeometry(24, 16)
+        east = game.edge_window(10, 20, 11, 20, geom=geom)
+        self.assertEqual((east.origin_x, east.origin_y, east.width, east.height), (34, 20, 1, 16))
+        south = game.edge_window(10, 20, 10, 21, geom=geom)
+        self.assertEqual((south.origin_x, south.origin_y, south.width, south.height), (10, 36, 24, 1))
+        west = game.edge_window(10, 20, 9, 20, geom=geom)
+        self.assertEqual((west.origin_x, west.width, west.height), (9, 1, 16))
+        north = game.edge_window(10, 20, 10, 19, geom=geom)
+        self.assertEqual((north.origin_y, north.width, north.height), (19, 24, 1))
+
+    def test_window_geometry_24x16_steps_converge(self):
+        game = GameState(seed=1, world=World())
+        geom = WindowGeometry(24, 16)
+        game.player.x, game.player.y = 60, 50
+        origin = (30, 30)
+        target = game.window_origin(geom=geom)
+        for _ in range(100):
+            if game.window_origin_matches_player(*origin, geom=geom):
+                break
+            origin = game.next_window_origin_toward_player(*origin, geom=geom)
+        self.assertEqual(origin, target)
+
+    def test_window_geometry_culls_remote_players(self):
+        game = GameState(seed=1, world=World())
+        mine = game.add_player(0x1001, 40, 40)
+        other = game.add_player(0x1002, 40 + 12, 40)
+        # Local x 28 in a window at (24, 32): inside 32 wide, outside 24.
+        self.assertEqual(len(game.remote_players_near(mine.token, 24, 32)), 1)
+        self.assertEqual(len(game.remote_players_near(mine.token, 24, 32, geom=WindowGeometry(24, 16))), 0)
+        other.x = 40
+        self.assertEqual(len(game.remote_players_near(mine.token, 24, 32, geom=WindowGeometry(24, 16))), 1)
 
     def test_game_needs_window_near_window_edge(self):
         game = GameState(seed=1, world=World())

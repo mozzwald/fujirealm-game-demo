@@ -4,6 +4,7 @@ import unittest
 
 import server.game as game_module
 from server.game import GameState, MAP_OVERWORLD
+from server.protocol import WindowGeometry
 from server.world import ROAD, WATER, World
 
 BRIDGE = (40, 30)
@@ -54,6 +55,15 @@ class BridgeMaskTest(unittest.TestCase):
         )
         col_local_y = BRIDGE[1] - ORIGIN_Y
         self.assertEqual(edge.tiles[col_local_y * edge.width + 0], WATER)
+
+    def test_24x16_window_uses_the_same_per_player_mask(self):
+        geom = WindowGeometry(24, 16)
+        unrepaired = self.game.window_at(ORIGIN_X, ORIGIN_Y, self.unrepaired.token, geom=geom)
+        repaired = self.game.window_at(ORIGIN_X, ORIGIN_Y, self.repaired.token, geom=geom)
+        self.assertEqual(unrepaired.tiles[LOCAL[1] * 24 + LOCAL[0]], WATER)
+        self.assertEqual(repaired.tiles[LOCAL[1] * 24 + LOCAL[0]], ROAD)
+        edge = self.game.edge_window(BRIDGE[0] - 24, ORIGIN_Y, BRIDGE[0] - 23, ORIGIN_Y, self.unrepaired.token, geom=geom)
+        self.assertEqual(edge.tiles[LOCAL[1]], WATER)
 
     def test_collision_blocks_unrepaired_and_allows_repaired(self):
         world = self.game.world_for(MAP_OVERWORLD)

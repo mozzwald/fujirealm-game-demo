@@ -22,7 +22,7 @@ from collections import deque
 from dataclasses import dataclass
 
 try:
-    from .game import MAP_OVERWORLD, GameState
+    from .game import MAP_OVERWORLD, RESPAWN_CORRECTION_TICKS, GameState
     from .lobby_client import LobbyConfig, LobbyPublisher
     from .pvp_bots import DEFAULT_PVP_BOT_TOKEN_BASE, PVP_BOT_MAX_COUNT, PvpBotConfig, PvpBotController
     from .protocol import (
@@ -33,8 +33,8 @@ try:
         REALTIME_MAX_REMOTE_PLAYERS_SUPPORTED,
         REALTIME_PACKET_BYTES,
         REALTIME_SMALL_PACKET_BYTES,
-        WINDOW_H,
-        WINDOW_W,
+        DEFAULT_WINDOW,
+        WindowGeometry,
         ItemDropsPacket,
         PacketError,
         PacketStreamDecoder,
@@ -81,7 +81,7 @@ try:
     from .quests import MSG_PLAYER_ENTERED, MSG_PLAYER_LEFT, MSG_WELCOME_BACK, MSG_WELCOME_NEW
     from .bootstrap_server import REGISTER, SMOKE_PROBE
 except ImportError:  # pragma: no cover - direct script execution
-    from game import MAP_OVERWORLD, GameState
+    from game import MAP_OVERWORLD, RESPAWN_CORRECTION_TICKS, GameState
     from lobby_client import LobbyConfig, LobbyPublisher
     from pvp_bots import DEFAULT_PVP_BOT_TOKEN_BASE, PVP_BOT_MAX_COUNT, PvpBotConfig, PvpBotController
     from protocol import (
@@ -92,8 +92,8 @@ except ImportError:  # pragma: no cover - direct script execution
         REALTIME_MAX_REMOTE_PLAYERS_SUPPORTED,
         REALTIME_PACKET_BYTES,
         REALTIME_SMALL_PACKET_BYTES,
-        WINDOW_H,
-        WINDOW_W,
+        DEFAULT_WINDOW,
+        WindowGeometry,
         ItemDropsPacket,
         PacketError,
         PacketStreamDecoder,
@@ -203,6 +203,11 @@ class ClientLinkProfile:
     burst_bytes: int  # token-bucket burst: ~BURST_SECONDS at byte_rate
     resync_row_budget: int  # WINDOW_ROW packets per tick during a fill
     edge_budget: int
+    # The terrain window this link holds, and whether the $BF bootstrap sends
+    # it as WINDOW chunks. Without them the client loads its first window the
+    # way it loads a new map: MAP_CHANGE, then a WINDOW_ROW fill.
+    window: WindowGeometry = DEFAULT_WINDOW
+    bootstrap_window: bool = True
 
 
 # Headroom for the client's own transmissions and serial service jitter on
@@ -218,6 +223,7 @@ LINK_BURST_SECONDS = 0.192
 LINK_PROFILE_DEFAULT = 0
 LINK_PROFILE_LYNX_COMLYNX = 1
 LINK_PROFILE_ATARI_19200 = 2
+LINK_PROFILE_ATARI_2600 = 3
 
 CLIENT_LINK_PROFILES: dict[int, ClientLinkProfile] = {
     # Atari at 31,250 baud (10 bits/byte): exactly today's constants.
@@ -263,6 +269,20 @@ CLIENT_LINK_PROFILES: dict[int, ClientLinkProfile] = {
         burst_bytes=236,
         resync_row_budget=1,
         edge_budget=DEFAULT_EDGE_BUDGET,
+    ),
+    # Atari 2600 on its FujiNet cart. The link is fast; what limits it is the
+    # 6507 decoding the stream in its blank time, about 1.2 KB/s. The window
+    # lives in the cart's 768 readable bytes beside entity tables and text,
+    # so it is 24x16 (384 B); the screen shows 18x12 of it.
+    LINK_PROFILE_ATARI_2600: ClientLinkProfile(
+        name="atari_2600",
+        line_rate=1920.0,
+        byte_rate=1229.0,
+        burst_bytes=236,
+        resync_row_budget=1,
+        edge_budget=DEFAULT_EDGE_BUDGET,
+        window=WindowGeometry(24, 16),
+        bootstrap_window=False,
     ),
 }
 DEFAULT_LOBBY_BASE_URL = "https://lobby.fujinet.online"
@@ -438,6 +458,10 @@ class ClientSession:
         self.link_profile_id = LINK_PROFILE_DEFAULT
         self.resync_row_budget = DEFAULT_RESYNC_ROW_BUDGET
         self.edge_budget = DEFAULT_EDGE_BUDGET
+        # The terrain window's size, from the link profile. Never overridden
+        # from the command line: the client's memory decides it.
+        self.window = DEFAULT_WINDOW
+        self.bootstrap_window = True
         self.out = SessionOutput(DEFAULT_CLIENT_BYTE_RATE, DEFAULT_CLIENT_BURST_BYTES)
 
     def next_seq(self) -> int:
@@ -602,6 +626,8 @@ class FujiRealmHybridServer:
             self.resync_row_budget if self.resync_row_budget is not None else profile.resync_row_budget
         )
         session.edge_budget = self.edge_budget if self.edge_budget is not None else profile.edge_budget
+        session.window = profile.window
+        session.bootstrap_window = profile.bootstrap_window
 
     def username_for_token(self, token: int) -> str:
         record = self.session_store.get_record(token)
@@ -990,7 +1016,8 @@ class FujiRealmHybridServer:
                     f"link profile token={hello.token} "
                     f"id={session.link_profile_id} {profile.name} "
                     f"rate={session.out.rate:.0f} burst={session.out.burst} "
-                    f"rows={session.resync_row_budget}"
+                    f"rows={session.resync_row_budget} "
+                    f"window={session.window.width}x{session.window.height}"
                 )
             player = self.game.ensure_player(hello.token)
             player = self.game.set_player_username(hello.token, self.username_for_token(hello.token))
@@ -999,8 +1026,9 @@ class FujiRealmHybridServer:
             else:
                 self.game.queue_activity_message(player, "Welcome to FujiRealm!", MSG_WELCOME_NEW)
             session.out.queue_reliable(encode_welcome(Welcome(player_id=1, seed=self.game.seed)))
-            for window_chunk in window_chunks(self.game.window(hello.token)):
-                session.out.queue_reliable(encode_window(window_chunk))
+            if session.bootstrap_window:
+                for window_chunk in window_chunks(self.game.window(hello.token)):
+                    session.out.queue_reliable(encode_window(window_chunk))
             # Bootstrap used to bypass the output scheduler and send roughly
             # 900 bytes in one burst. ComLynx has no flow control, so pace one
             # complete BF frame at a time through the normal per-client budget.
@@ -1041,7 +1069,7 @@ class FujiRealmHybridServer:
                     session.last_heard_at = time.monotonic()
                     continue
                 if session.token is None:
-                    self._attach_realtime(session, auth.token)
+                    self._attach_realtime(session, auth.token, auth.profile)
                     continue
                 continue
             if session.token is None:
@@ -1134,7 +1162,7 @@ class FujiRealmHybridServer:
             f"delta={delta} total={current}"
         )
 
-    def _attach_realtime(self, session: ClientSession, token: int) -> None:
+    def _attach_realtime(self, session: ClientSession, token: int, auth_profile: int = 0) -> None:
         stale = self.realtime_by_token.get(token)
         was_realtime_online = stale is not None
         if stale is not None and stale is not session:
@@ -1147,37 +1175,45 @@ class FujiRealmHybridServer:
         player = self.game.set_player_username(token, self.username_for_token(token))
         session.token = token
         session.last_heard_at = time.monotonic()
-        session.window_origin = self.game.window_origin(token)
+        # Phase 54: adopt the link profile before deriving anything from it,
+        # since the window's size is part of the profile. A profile named in
+        # AUTH wins (a reconnect or server restart with no HELLO of its own),
+        # then a same-socket client's own HELLO, then a HELLO made on another
+        # connection under this token. A miss leaves the accept-time default.
+        bootstrapped_profile = self.bootstrapped_profiles.pop(token, None)
+        if auth_profile in CLIENT_LINK_PROFILES and auth_profile != LINK_PROFILE_DEFAULT:
+            profile_id = auth_profile
+        elif session.bootstrap_done or bootstrapped_profile is None:
+            profile_id = session.link_profile_id
+        else:
+            profile_id = bootstrapped_profile
+        self._apply_link_profile(session, profile_id)
+        session.window_origin = self.game.window_origin(token, geom=session.window)
         session.message_counter_sent = player.message_counter
         session.respawn_counter_sent = player.respawn_counter
         # No bootstrap since the last attach: the client's terrain cache may
         # not match the window origin we just derived. Force a re-bootstrap.
         session.needs_full_resync = token not in self.bootstrapped_tokens
         self.bootstrapped_tokens.pop(token, None)
-        # Phase 54: adopt the profile declared at bootstrap. A same-socket
-        # client already carries it on the session (the fallback); a
-        # second-connection client's fresh session picks it up by token. A
-        # miss leaves the accept-time default, which is profile 0.
-        self._apply_link_profile(
-            session, self.bootstrapped_profiles.pop(token, session.link_profile_id)
-        )
-        if player.transition_loading:
+        if not session.bootstrap_window:
+            # A client whose bootstrap carries no window (the 2600) loads its
+            # first one as it loads a new map: MAP_CHANGE for the player's
+            # map, a WINDOW_ROW fill, WINDOW_COMMIT, MAP_READY. That tells it
+            # where it stands, which no fill alone does, and play stays paused
+            # until it is ready. The MAP_CHANGE re-send starts the fill, so no
+            # separate full resync is wanted.
+            session.needs_full_resync = False
+            self._synthesize_map_change(session, player)
+            player.transition_loading = True
+            player.transition_loading_ticks = 0
+            player.respawn_correction_ticks = RESPAWN_CORRECTION_TICKS
+        elif player.transition_loading:
             if session.needs_full_resync:
                 # Client state unknown mid-transition: synthesize the
                 # MAP_CHANGE for the player's current map so the re-send
                 # loop drives the client onto it, keeping play paused
                 # until it reports ready.
-                tileset_id, palette_id = self.game.map_art_ids(player.map_id)
-                session.last_map_change = MapChangePacket(
-                    seq=0,
-                    map_id=player.map_id,
-                    spawn_x=player.x,
-                    spawn_y=player.y,
-                    tileset_id=tileset_id,
-                    palette_id=palette_id,
-                    flags=1,
-                )
-                session.map_change_sent_at = 0.0
+                self._synthesize_map_change(session, player)
             else:
                 # A fresh bootstrap delivered the current map's window and
                 # art; the client is effectively ready.
@@ -1199,17 +1235,7 @@ class FujiRealmHybridServer:
             # PvP realm sees Overworld colors on their next login).
             # Overworld starts need no correction since that already
             # matches the client default.
-            tileset_id, palette_id = self.game.map_art_ids(player.map_id)
-            session.last_map_change = MapChangePacket(
-                seq=0,
-                map_id=player.map_id,
-                spawn_x=player.x,
-                spawn_y=player.y,
-                tileset_id=tileset_id,
-                palette_id=palette_id,
-                flags=1,
-            )
-            session.map_change_sent_at = 0.0
+            self._synthesize_map_change(session, player)
             player.transition_loading = True
         self.realtime_by_token[token] = session
         self.session_store.set_online(token, True)
@@ -1225,6 +1251,24 @@ class FujiRealmHybridServer:
             f"{' (needs resync)' if session.needs_full_resync else ''}"
         )
 
+    def _synthesize_map_change(self, session: ClientSession, player) -> None:
+        """Queue a MAP_CHANGE onto the player's current map, at their position.
+
+        The re-send loop in _send_tick_packets sends it on the next tick and
+        starts the window fill.
+        """
+        tileset_id, palette_id = self.game.map_art_ids(player.map_id)
+        session.last_map_change = MapChangePacket(
+            seq=0,
+            map_id=player.map_id,
+            spawn_x=player.x,
+            spawn_y=player.y,
+            tileset_id=tileset_id,
+            palette_id=palette_id,
+            flags=1,
+        )
+        session.map_change_sent_at = 0.0
+
     def _handle_resync_request(self, session: ClientSession, resync) -> None:
         token = session.token
         if token is None:
@@ -1234,8 +1278,9 @@ class FujiRealmHybridServer:
             # transaction: cancel whatever is in flight and start over.
             self._start_window_resync(session, "client requested clean fill")
             return
+        geom = session.window
         if session.fill_origin is not None and resync.fill_id == session.fill_id:
-            missing = [row for row in range(WINDOW_H) if not (resync.rows_have >> row) & 1]
+            missing = [row for row in range(geom.height) if not (resync.rows_have >> row) & 1]
             session.resync_rows = missing
             session.fill_waiting_for_commit = False
             self._log_debug(
@@ -1265,8 +1310,8 @@ class FujiRealmHybridServer:
         world = self.game.world_for(player.map_id)
         client_origin = (resync.origin_x, resync.origin_y)
         origin_valid = (
-            0 <= client_origin[0] <= world.width - WINDOW_W
-            and 0 <= client_origin[1] <= world.height - WINDOW_H
+            0 <= client_origin[0] <= world.width - geom.width
+            and 0 <= client_origin[1] <= world.height - geom.height
         )
         gap = abs(client_origin[0] - session.window_origin[0]) + abs(
             client_origin[1] - session.window_origin[1]
@@ -1291,9 +1336,9 @@ class FujiRealmHybridServer:
         # only the missing rows instead of restarting all 24.
         rows = None
         if resync.rows_have:
-            target_origin = self.game.window_origin(token)
+            target_origin = self.game.window_origin(token, geom=geom)
             if (resync.fill_origin_x, resync.fill_origin_y) == target_origin:
-                missing = [row for row in range(WINDOW_H) if not (resync.rows_have >> row) & 1]
+                missing = [row for row in range(geom.height) if not (resync.rows_have >> row) & 1]
                 if missing:
                     rows = missing
         self._start_window_resync(session, f"client request gap={gap}", rows)
@@ -1384,12 +1429,12 @@ class FujiRealmHybridServer:
         queued = False
         while len(session.inflight_steps) < CACHE_STEP_PIPELINE:
             base = session.inflight_steps[-1][1] if session.inflight_steps else session.window_origin
-            if game.window_origin_matches_player(base[0], base[1], token):
+            if game.window_origin_matches_player(base[0], base[1], token, geom=session.window):
                 break
-            next_origin = game.next_window_origin_toward_player(base[0], base[1], token)
+            next_origin = game.next_window_origin_toward_player(base[0], base[1], token, geom=session.window)
             if next_origin == base:
                 break
-            edge = game.edge_window(base[0], base[1], next_origin[0], next_origin[1], token)
+            edge = game.edge_window(base[0], base[1], next_origin[0], next_origin[1], token, geom=session.window)
             session.next_cache_revision = (session.next_cache_revision + 1) & 0xFFFF or 1
             packet = encode_terrain_edge(
                 TerrainEdgePacket(
@@ -1501,9 +1546,9 @@ class FujiRealmHybridServer:
             return
         self._cancel_inflight_step(session)
         session.fill_id = (session.fill_id + 1) & 0xFF or 1
-        session.fill_origin = self.game.window_origin(token)
+        session.fill_origin = self.game.window_origin(token, geom=session.window)
         session.fill_waiting_for_commit = False
-        session.resync_rows = list(rows) if rows is not None else list(range(WINDOW_H))
+        session.resync_rows = list(rows) if rows is not None else list(range(session.window.height))
         self._log_debug(
             f"window resync token={token} origin={session.fill_origin[0]},{session.fill_origin[1]} "
             f"rows={len(session.resync_rows)} ({reason})"
@@ -1628,7 +1673,7 @@ class FujiRealmHybridServer:
                 # transaction rather than waiting forever with edges blocked.
                 self._start_window_resync(session, "window commit timeout")
             if session.resync_rows is None and not session.fill_waiting_for_commit:
-                target_origin = game.window_origin(token)
+                target_origin = game.window_origin(token, geom=session.window)
                 origin_gap = abs(target_origin[0] - session.window_origin[0]) + abs(
                     target_origin[1] - session.window_origin[1]
                 )
@@ -1662,9 +1707,12 @@ class FujiRealmHybridServer:
                                 origin_x=origin_x,
                                 origin_y=origin_y + row,
                                 row_index=row,
-                                tiles=game.window_row_tiles(origin_x, origin_y + row, session.token),
+                                tiles=game.window_row_tiles(
+                                    origin_x, origin_y + row, session.token, geom=session.window
+                                ),
                                 fill_id=session.fill_id,
-                            )
+                            ),
+                            width=session.window.width,
                         )
                     )
                     budget -= 1
@@ -1679,7 +1727,7 @@ class FujiRealmHybridServer:
             elif not session.fill_waiting_for_commit:
                 self._service_cache_step(session, now)
 
-            snapshot = game.snapshot_for_window(*session.window_origin, token)
+            snapshot = game.snapshot_for_window(*session.window_origin, token, geom=session.window)
             world_packet = WorldStatePacket(
                 seq=session.next_seq(),
                 player_x=snapshot.player_x,
@@ -1712,7 +1760,7 @@ class FujiRealmHybridServer:
             active_tokens = set(self.realtime_by_token) | self.pvp_bot_tokens
             records = game.remote_players_near(
                 token, *session.window_origin, limit=self.visible_remotes,
-                active_tokens=active_tokens,
+                active_tokens=active_tokens, geom=session.window,
             )
             if records != session.remote_sent or (
                 records and now - session.remote_sent_at >= REMOTE_REFRESH_INTERVAL
@@ -1728,7 +1776,7 @@ class FujiRealmHybridServer:
                 )
 
             # Item drops: same change-driven rule as remote players.
-            item_records = game.item_drops_near(token, *session.window_origin)
+            item_records = game.item_drops_near(token, *session.window_origin, geom=session.window)
             if item_records != session.items_sent or (
                 item_records and now - session.items_sent_at >= REMOTE_REFRESH_INTERVAL
             ):

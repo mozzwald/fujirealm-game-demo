@@ -12,6 +12,9 @@ VERSION = 1
 MAX_BEAVERS = 6
 WINDOW_W = 32
 WINDOW_H = 24
+# A WINDOW_ROW carries its tile count in the status byte; the v3 payload
+# (54 bytes) less the 4-byte row header bounds it.
+WINDOW_ROW_MAX_TILES = 50
 WINDOW_CHUNK_MAX_ROWS = 3
 REALTIME_MAGIC = 0xAD
 REALTIME_VERSION = 2
@@ -140,6 +143,22 @@ REALTIME_SMALL_TYPES = frozenset(
         RealtimeType.CACHE_STEP_ACK,
     }
 )
+
+
+@dataclass(frozen=True)
+class WindowGeometry:
+    """A session's terrain window, in tiles.
+
+    Every client but the Atari 2600 keeps the historical 32x24 window. The
+    2600 holds its window in 768 bytes of cart memory shared with everything
+    else, so its link profile asks for a smaller one.
+    """
+
+    width: int
+    height: int
+
+
+DEFAULT_WINDOW = WindowGeometry(WINDOW_W, WINDOW_H)
 
 
 @dataclass(frozen=True)
@@ -357,6 +376,10 @@ class PlayerCommandPacket:
 class AuthPacket:
     seq: int
     token: int
+    # The client's link profile, for a realtime attach that did not follow
+    # this client's own $BF HELLO (a reconnect, a server restart). Zero says
+    # nothing and, as a trailing zero, is never on the wire.
+    profile: int = 0
 
 
 @dataclass(frozen=True)
@@ -404,7 +427,7 @@ class ResyncRequestPacket:
 
     A small origin gap is repaired by rewinding the server's edge stream;
     only large/unknown gaps need a full window fill. `rows_have` is a 24-bit
-    bitmap (bit N set = WINDOW_ROW N already received) for the client's
+    bitmap, bits 0 to the window height - 1 (bit N set = WINDOW_ROW N already received) for the client's
     in-progress fill at `fill_origin_x/y`; when it is non-zero and the fill
     origin matches the server's target, the server resends only the missing
     rows instead of restarting a full 24-row fill. Old clients leave these
@@ -1093,13 +1116,14 @@ def decode_player_command(data: bytes) -> PlayerCommandPacket:
 def encode_auth(msg: AuthPacket) -> bytes:
     data = _realtime_base(RealtimeType.AUTH, msg.seq)
     REALTIME_AUTH_STRUCT.pack_into(data, REALTIME_HEAD_STRUCT.size, msg.token & 0xFFFFFFFF)
+    data[REALTIME_HEAD_STRUCT.size + REALTIME_AUTH_STRUCT.size] = msg.profile & 0xFF
     return _finalize_realtime(data)
 
 
 def decode_auth(data: bytes) -> AuthPacket:
     data, _, seq = _validate_realtime(data, RealtimeType.AUTH)
     (token,) = REALTIME_AUTH_STRUCT.unpack_from(data, REALTIME_HEAD_STRUCT.size)
-    return AuthPacket(seq, token)
+    return AuthPacket(seq, token, data[REALTIME_HEAD_STRUCT.size + REALTIME_AUTH_STRUCT.size])
 
 
 def encode_remote_players(msg: RemotePlayersPacket) -> bytes:
@@ -1234,8 +1258,8 @@ def decode_map_ready(data: bytes) -> MapReadyPacket:
     return MapReadyPacket(seq, data[offset], data[offset + 1], data[offset + 2])
 
 
-def encode_window_row(msg: WindowRowPacket) -> bytes:
-    if len(msg.tiles) != WINDOW_W:
+def encode_window_row(msg: WindowRowPacket, width: int = WINDOW_W) -> bytes:
+    if not 1 <= width <= WINDOW_ROW_MAX_TILES or len(msg.tiles) != width:
         raise PacketError("bad window row tile count")
     data = _realtime_base(RealtimeType.WINDOW_ROW, msg.seq, len(msg.tiles))
     REALTIME_WINDOW_ROW_HEAD_STRUCT.pack_into(
@@ -1246,18 +1270,18 @@ def encode_window_row(msg: WindowRowPacket) -> bytes:
         msg.row_index & 0xFF,
         msg.fill_id & 0xFF,
     )
-    data[REALTIME_WINDOW_ROW_TILE_OFFSET : REALTIME_WINDOW_ROW_TILE_OFFSET + WINDOW_W] = msg.tiles
+    data[REALTIME_WINDOW_ROW_TILE_OFFSET : REALTIME_WINDOW_ROW_TILE_OFFSET + width] = msg.tiles
     return _finalize_realtime(data)
 
 
-def decode_window_row(data: bytes) -> WindowRowPacket:
+def decode_window_row(data: bytes, width: int = WINDOW_W) -> WindowRowPacket:
     data, status, seq = _validate_realtime(data, RealtimeType.WINDOW_ROW)
-    if status != WINDOW_W:
+    if status != width:
         raise PacketError("bad window row tile count")
     origin_x, origin_y, row_index, fill_id = REALTIME_WINDOW_ROW_HEAD_STRUCT.unpack_from(
         data, REALTIME_HEAD_STRUCT.size
     )
-    tiles = bytes(data[REALTIME_WINDOW_ROW_TILE_OFFSET : REALTIME_WINDOW_ROW_TILE_OFFSET + WINDOW_W])
+    tiles = bytes(data[REALTIME_WINDOW_ROW_TILE_OFFSET : REALTIME_WINDOW_ROW_TILE_OFFSET + width])
     return WindowRowPacket(seq, origin_x, origin_y, row_index, tiles, fill_id)
 
 
